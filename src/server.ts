@@ -1,16 +1,36 @@
 import "dotenv/config";
+import crypto from "node:crypto";
 import express from "express";
-import cors from "cors";
 import { sendBulkToPhones } from "./services/sendBulk.js";
 
 const app = express();
 const PORT = process.env.PORT ?? 3000;
 
-app.use(cors());
-app.use(express.json());
+// Only the backend (server-to-server) and Meta call this service; no browser
+// origins need access, so CORS stays closed.
+app.disable("x-powered-by");
+app.set("trust proxy", 1);
+app.use(
+  express.json({
+    // Keep the raw body so Meta's webhook signature can be verified.
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+    },
+  }),
+);
 
-/** Optional: require WORKER_SECRET header to avoid public abuse. Set on Render. */
-const WORKER_SECRET = process.env.WORKER_SECRET;
+/** Constant-time string comparison (avoids leaking secrets via timing). */
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
+/** Shared secret with the backend (same value as WHATSAPP_WORKER_SECRET on Vercel). Required. */
+const WORKER_SECRET = process.env.WORKER_SECRET?.trim();
+if (!WORKER_SECRET) {
+  console.error("❌ WORKER_SECRET is not set: /send-bulk will reject every request.");
+}
 
 function requireSecret(
   req: express.Request,
@@ -18,16 +38,35 @@ function requireSecret(
   next: express.NextFunction,
 ) {
   if (!WORKER_SECRET) {
-    return next();
+    // Fail closed: an unprotected /send-bulk would let anyone send WhatsApp messages at our cost.
+    res.status(503).json({ success: false, error: "Worker secret is not configured" });
+    return;
   }
+  const header = req.headers["x-worker-secret"];
   const value =
     req.headers.authorization?.replace(/^Bearer\s+/i, "") ??
-    req.headers["x-worker-secret"];
-  if (value !== WORKER_SECRET) {
+    (typeof header === "string" ? header : "");
+  if (!safeEqual(value, WORKER_SECRET)) {
     res.status(401).json({ success: false, error: "Unauthorized" });
     return;
   }
   next();
+}
+
+/** Meta App Secret (App settings → Basic). When set, webhook POSTs must carry a valid X-Hub-Signature-256. */
+const META_APP_SECRET = process.env.META_APP_SECRET?.trim();
+if (!META_APP_SECRET) {
+  console.warn("⚠️  META_APP_SECRET is not set: webhook payload signatures are not verified.");
+}
+
+function isValidMetaSignature(req: express.Request): boolean {
+  if (!META_APP_SECRET) return true;
+  const signature = req.headers["x-hub-signature-256"];
+  const raw = (req as express.Request & { rawBody?: Buffer }).rawBody;
+  if (typeof signature !== "string" || !raw) return false;
+  const expected =
+    "sha256=" + crypto.createHmac("sha256", META_APP_SECRET).update(raw).digest("hex");
+  return safeEqual(signature, expected);
 }
 
 /**
@@ -178,8 +217,8 @@ app.get("/webhook", (req, res) => {
   const challenge = req.query["hub.challenge"];
 
   if (mode === "subscribe") {
-    // If WEBHOOK_VERIFY_TOKEN is set, Meta's token must match; if not set, any token is accepted
-    if (WEBHOOK_VERIFY_TOKEN && token !== WEBHOOK_VERIFY_TOKEN) {
+    // Meta's token must match WEBHOOK_VERIFY_TOKEN (fail closed when it isn't configured)
+    if (!WEBHOOK_VERIFY_TOKEN || typeof token !== "string" || !safeEqual(token, WEBHOOK_VERIFY_TOKEN)) {
       console.warn("[Webhook] Verify token mismatch");
       res.status(403).send("Forbidden");
       return;
@@ -193,6 +232,11 @@ app.get("/webhook", (req, res) => {
 
 /** POST /webhook - Meta sends message status updates (accepted, sent, delivered, read, failed) and incoming messages */
 app.post("/webhook", (req, res) => {
+  if (!isValidMetaSignature(req)) {
+    console.warn("[Webhook] Rejected payload with missing/invalid signature");
+    res.status(401).send("Invalid signature");
+    return;
+  }
   // Always respond 200 quickly so Meta doesn't retry
   res.status(200).send("OK");
 
